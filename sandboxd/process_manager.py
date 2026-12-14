@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import socket as sockets
 import threading
 import time
 from dataclasses import dataclass, field
@@ -57,7 +58,9 @@ class DockerExecHandle:
     def frames(self) -> Iterator[tuple[int, bytes]]:
         from docker.utils.socket import frames_iter
 
-        yield from frames_iter(self.socket, tty=False)
+        stream = self.socket
+        if stream is not None:
+            yield from frames_iter(stream, tty=False)
 
     def inspect(self) -> dict[str, Any]:
         value = self.api.exec_inspect(self.exec_id)
@@ -68,21 +71,22 @@ class DockerExecHandle:
     def write(self, payload: bytes) -> int:
         data = bytes(payload)
         with self._write_lock:
-            if self._closed:
+            stream = self.socket
+            if self._closed or stream is None:
                 raise OSError("Docker Exec socket 已关闭")
-            sendall = getattr(self.socket, "sendall", None)
+            sendall = getattr(stream, "sendall", None)
             if not callable(sendall):
                 # Docker SDK 7.1 在 Unix Socket 上返回只读 SocketIO，
                 # 双向 hijack socket 位于其 _sock 中。
                 sendall = getattr(
-                    getattr(self.socket, "_sock", None),
+                    getattr(stream, "_sock", None),
                     "sendall",
                     None,
                 )
             if callable(sendall):
                 sendall(data)
                 return len(data)
-            write = getattr(self.socket, "write", None)
+            write = getattr(stream, "write", None)
             if not callable(write):
                 raise OSError("Docker Exec socket 不支持 stdin")
             written = 0
@@ -94,7 +98,7 @@ class DockerExecHandle:
                 if int(count) <= 0:
                     raise OSError("Docker Exec stdin 写入失败")
                 written += int(count)
-            flush = getattr(self.socket, "flush", None)
+            flush = getattr(stream, "flush", None)
             if callable(flush):
                 flush()
             return written
@@ -104,12 +108,25 @@ class DockerExecHandle:
             if self._closed:
                 return
             self._closed = True
-            close = getattr(self.socket, "close", None)
-            if callable(close):
+            stream, self.socket = self.socket, None
+            # SDK 的 SocketIO 仍引用持有独占连接的 HTTP 响应。先关响应，
+            # 再兜底关闭流和底层套接字，不能等终态记录被回收时才释放。
+            response = getattr(stream, "_response", None)
+            raw = getattr(stream, "_sock", None)
+            if isinstance(raw, sockets.socket):
+                # 取消可能与读帧或写入并行，先唤醒阻塞中的调用。
                 try:
-                    close()
-                except Exception:
+                    raw.shutdown(sockets.SHUT_RDWR)
+                except OSError:
                     pass
+            for owner in (response, stream, raw):
+                close = getattr(owner, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        # 单层失败时仍要释放其他层。
+                        pass
 
 
 class DockerExecAdapter:
